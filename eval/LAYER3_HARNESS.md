@@ -165,12 +165,22 @@ Failed to create engine: INTERNAL: ERROR:
 
 (`TF_LITE_VISION_ENCODER` / `TF_LITE_AUDIO_ENCODER_HW` "not found" are benign —
 optional-encoder probes on a text-only model.) Root status text not surfaced.
-**Leading hypothesis:** runtime/model-version mismatch — Layer 1 verified this
-exact bundle on `litert-lm` **0.11.0** (PyPI) while the iOS framework is pinned
-to **`v0.10.2`** (`package.json litertLm.iosGitTag`); the MediaPipe-converted
-bundle may need a newer compiled-model runtime than 0.10.2 on iOS. Confirm by
-running the v0.10.2 CLI against this bundle, or rebuilding from a newer
-LiteRT-LM tag (`ios-engine-fixes.patch` would need re-authoring for it).
+
+**Version-mismatch hypothesis: TESTED → REFUTED.** `litert-lm==0.10.1` (PyPI;
+the v0.10.x runtime line — iOS is git `v0.10.2`, and `0.11.0` already passed
+Layer 1) loaded `mediapipe/model.litertlm` and generated **byte-identical**
+WAVE JSON to Layer 1, exit 0, zero engine-creation errors. So the v0.10.x
+runtime handles this exact bundle perfectly on host — **it is not a
+runtime-version or model-format problem, and not the bundle.**
+
+**Therefore finding #3 is iOS-cross-build-specific.** The defect is in how
+*this iOS xcframework* is produced — candidate causes (none proven): the
+stubbed Rust/llguidance deps + `LITERT_LM_FST_CONSTRAINTS_DISABLED=1`, a
+TFLite delegate/op absent in the iOS cross-compile, or the build script's
+"find every `.o` + libtool-merge" packaging dropping/duplicating something the
+compiled-model executor needs at runtime. This is genuine §4 build
+engineering (investigate the iOS build config/stubs/packaging) — but the
+"rebuild from a newer LiteRT-LM tag" path is now **ruled out**.
 
 **Layer 1 remains the verification of record** that the WAVE fine-tune is
 intact and the bundle is shippable on the LiteRT runtime.
