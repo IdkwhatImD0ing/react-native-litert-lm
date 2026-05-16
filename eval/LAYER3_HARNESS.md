@@ -87,13 +87,57 @@ framework). This is issue #1 **§4** — a separate, heavy Bazel/iOS effort
 this ("stubbed dependencies"; only ever smoke-tested via the *macOS* CLI, never
 on iOS).
 
+### §4 rebuild was performed — outcome: defect #1 fixed, defect #2 revealed
+
+The xcframework was rebuilt from LiteRT-LM **v0.10.2** + this repo's
+`scripts/patches/ios-engine-fixes.patch` (Bazelisk 1.29.0 / Bazel 7.6.1 /
+Xcode 26.5; Bazel cache was warm so it took minutes, not the budgeted hours).
+
+**Defect #1 (empty engine registry) — FIXED & verified.** The Wave team's
+HF framework was built from LiteRT-LM `main`, so the `v0.10.2` patch never
+applied. Building `v0.10.2` *with* the patch: `c/engine.cc` now calls
+`ForceLinkEngineImpl()` (the patch's external anchor, outside the anon
+namespace), and the rebuilt framework contains the LiteRtCompiledModel engine
+code — **13+ engine symbols vs 0** in the HF build. This is the correct fix and
+needs **no `-force_load`** (so no miniaudio collision from that path).
+
+**Defect #2 (independent, now the blocker) — miniaudio double-definition at
+the consuming app link.** The `v0.10.2` source build's miniaudio
+implementation is emitted by `external/miniaudio/.../miniaudio.o` (sole
+definer of ~1171 `_ma_*`), while `runtime/components/preprocessor/.../
+audio_preprocessor_miniaudio.o` *references* a 5-symbol `_ma_decoder_*`
+subset. The app link fails with **~1171 duplicate `_ma_*` symbols**, both
+cited as the *same* `LiteRTLM[863](miniaudio.o)` member — i.e. the static
+framework's miniaudio is effectively pulled twice into the final image. The HF
+`main` build did **not** exhibit this (different source layout / symbol
+visibility), but it had defect #1. So **neither the HF framework nor the
+v0.10.2 rebuild is consumer-usable as-is — for different reasons.**
+
+Tried & ruled out (bounded, then stopped per plan): basename-dedupe of the
+object list → drops distinct same-basename TfLite objects → undefined TfLite
+symbols. Content-hash dedupe → no-op (objects are distinct). Excluding the
+standalone `external/miniaudio` object → 5 `_ma_decoder_*` undefined (the
+preprocessor only references them). None is a clean fix; the speculative
+build-script edits were reverted.
+
+**Properly-scoped remaining work (genuine §4, not a quick patch):** make the
+v0.10.2 static framework link cleanly — options: (a) build miniaudio with
+hidden/`__private_extern__` visibility or as a single weak-symbol TU; (b) fix
+the consumer link topology so the LiteRTLM static archive is referenced once;
+(c) replace the script's "find every `.o` + libtool-merge" with proper Bazel
+target selection (`bazel build //c:engine` linkable output) so only one
+miniaudio impl is included. Each needs real investigation of the v0.10.2
+Bazel graph + the CocoaPods link line — the issue's budgeted 8–12 h effort.
+
 ### Net Layer 3 status
 
-Everything on the RN/integration side is built and proven (signing,
-entitlements, autorun, downloadModel, capture). The **only** remaining blocker
-is the broken prebuilt engine binary, which needs a source rebuild (§4).
-On-device *generation* was therefore not achieved; **Layer 1 remains the
-verification of record** that the WAVE fine-tune is intact.
+RN/integration side fully proven (signing, paid-team provisioning + memory
+entitlements, autorun, `downloadModel` of the 5 GB bundle on-device, log
+capture). Engine **registry** defect is fixed by the patched source build.
+On-device *generation* is still blocked by the independent miniaudio
+consumer-link defect (#2), now fully characterized with a concrete remediation
+path. **Layer 1 remains the verification of record** that the WAVE fine-tune
+is intact and the bundle is shippable on the LiteRT runtime.
 
 ## Acceptance (issue #1 §6 Layer 3)
 
