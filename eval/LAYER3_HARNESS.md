@@ -87,6 +87,21 @@ framework). This is issue #1 **§4** — a separate, heavy Bazel/iOS effort
 this ("stubbed dependencies"; only ever smoke-tested via the *macOS* CLI, never
 on iOS).
 
+> **CORRECTION (supersedes the section below).** An observer (GPT-5.5)
+> correctly flagged that the "independent defect #2" was measured on a
+> **contaminated link line**: the `-force_load` source was reverted but the
+> generated Xcode project was never regenerated, so a stale
+> `-force_load …/LiteRTLM.framework/LiteRTLM` persisted in
+> `project.pbxproj` + `Pods-LLMTest.*.xcconfig`. Both "defect #2" device
+> builds in fact had `-force_load` on the `Ld` line. A clean-state validation
+> — rebuild framework from the original script + patch, `expo prebuild
+> --clean`, fresh `pod install`, **verified zero `force_load` anywhere**,
+> inspect `Ld` (no `-force_load`) — **`BUILD SUCCEEDED`**: no duplicate, no
+> undefined symbols, 321 engine symbols in the app binary. **Defect #2 is
+> withdrawn — it was not real.** The unmodified podspec + original build
+> script link cleanly with the patched framework. The remaining blocker is a
+> new finding #3 (compiled-model/runtime-version), below.
+
 ### §4 rebuild was performed — outcome: defect #1 fixed, defect #2 revealed
 
 The xcframework was rebuilt from LiteRT-LM **v0.10.2** + this repo's
@@ -129,15 +144,36 @@ target selection (`bazel build //c:engine` linkable output) so only one
 miniaudio impl is included. Each needs real investigation of the v0.10.2
 Bazel graph + the CocoaPods link line — the issue's budgeted 8–12 h effort.
 
-### Net Layer 3 status
+### Net Layer 3 status (corrected)
 
 RN/integration side fully proven (signing, paid-team provisioning + memory
-entitlements, autorun, `downloadModel` of the 5 GB bundle on-device, log
-capture). Engine **registry** defect is fixed by the patched source build.
-On-device *generation* is still blocked by the independent miniaudio
-consumer-link defect (#2), now fully characterized with a concrete remediation
-path. **Layer 1 remains the verification of record** that the WAVE fine-tune
-is intact and the bundle is shippable on the LiteRT runtime.
+entitlements, autorun, `downloadModel` of the 5 GB bundle on-device, clean
+link). **Defect #1 (empty registry) is fixed** by the `v0.10.2`+patch source
+build, *verified on device*: the engine now registers, initializes TF-Lite,
+and attempts to load the model. **Defect #2 is withdrawn** (stale-`-force_load`
+artifact; observer-credited).
+
+**Remaining blocker — finding #3 (hypothesis, not asserted):** on-device the
+`v0.10.2` LiteRT compiled-model executor fails creating the model from
+`mediapipe/model.litertlm`:
+
+```
+Failed to create engine: INTERNAL: ERROR:
+  [runtime/executor/llm_litert_compiled_model_executor.cc:1568]
+  └ ERROR: [external/litert/litert/cc/litert_compiled_model.h:1140]
+```
+
+(`TF_LITE_VISION_ENCODER` / `TF_LITE_AUDIO_ENCODER_HW` "not found" are benign —
+optional-encoder probes on a text-only model.) Root status text not surfaced.
+**Leading hypothesis:** runtime/model-version mismatch — Layer 1 verified this
+exact bundle on `litert-lm` **0.11.0** (PyPI) while the iOS framework is pinned
+to **`v0.10.2`** (`package.json litertLm.iosGitTag`); the MediaPipe-converted
+bundle may need a newer compiled-model runtime than 0.10.2 on iOS. Confirm by
+running the v0.10.2 CLI against this bundle, or rebuilding from a newer
+LiteRT-LM tag (`ios-engine-fixes.patch` would need re-authoring for it).
+
+**Layer 1 remains the verification of record** that the WAVE fine-tune is
+intact and the bundle is shippable on the LiteRT runtime.
 
 ## Acceptance (issue #1 §6 Layer 3)
 
