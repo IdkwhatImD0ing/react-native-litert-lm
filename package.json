@@ -4,7 +4,13 @@
   "litertLm": {
     "version": "0.10.2",
     "androidMavenVersion": "0.10.2",
-    "iosGitTag": "v0.10.2"
+    "iosGitTag": "v0.10.2",
+    "iosFrameworks": {
+      "url": "https://huggingface.co/Maelstrome/lora-wave-session-r32/resolve/main/native/ios/LiteRTLM-ios-frameworks.zip",
+      "sha256": "bb5a16c8c6f73e7ca7e0e77dfaa59d9cc6c63415f984fc58ae5debd53dd7029f",
+      "bytes": 67312757,
+      "source": "Wave fork iOS frameworks: LiteRT-LM main@2f70ce8, built via scripts/build-ios-engine.sh for react-native-litert-lm@0.3.6, CPU-smoke-verified; replaces the stale upstream v0.10.2 bundle missing from hung-yueh#9"
+    }
   },
   "description": "High-performance LLM inference for React Native using LiteRT-LM. Optimized for Gemma 4 and other on-device language models.",
   "license": "MIT",

@@ -39,6 +39,10 @@ yarn-error.log*
 # Model files (large, should not be committed)
 *.litertlm
 
+# Scratch downloads (HF bundles, large) and eval outputs
+scratch/
+eval/out/
+
 # iOS frameworks (built from source or downloaded from releases)
 ios/Frameworks/
 # Prebuilt framework zip (uploaded to GitHub Releases, not committed)

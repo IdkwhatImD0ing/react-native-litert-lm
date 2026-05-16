@@ -336,6 +336,21 @@ All exported model URLs are **public — no authentication required**. Pass them
 | Phi-4 Mini    | ~2 GB   | 4 GB+   | Microsoft's small LLM |
 | Qwen 2.5 1.5B | ~1.5 GB | 4 GB+   | Multilingual          |
 
+### Custom fine-tuned `.litertlm` bundles
+
+Custom LoRA fine-tunes exported to a single pre-merged `.litertlm` bundle load
+through the **standard API with no special configuration** — pass the bundle
+path to `loadModel()` (or a URL to `useModel()` / `downloadModel()`) and use
+`sendMessage` / `sendMessageAsync` as usual. Runtime LoRA-adapter switching is
+not required for pre-merged bundles.
+
+The WAVE Gemma 4 E2B fine-tune
+([`Maelstrome/lora-wave-session-r32`](https://huggingface.co/Maelstrome/lora-wave-session-r32),
+`mediapipe/model.litertlm`, ~4.95 GB) is **verified working** on the LiteRT
+runtime — see [`eval/LAYER1_RESULTS.md`](./eval/LAYER1_RESULTS.md). The
+[`eval/`](./eval/) harness is a reusable, zero-dependency way to smoke-test any
+custom bundle before wiring it into the app.
+
 ## API Reference
 
 ### `createLLM(options?): LiteRTLM`

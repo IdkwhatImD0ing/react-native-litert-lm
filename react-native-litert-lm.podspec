@@ -45,6 +45,25 @@ Pod::Spec.new do |s|
     'OTHER_LDFLAGS' => '$(inherited) -ObjC',
   }
 
+  # KNOWN DEFECT — prebuilt iOS LiteRTLM.xcframework is not usable as-is.
+  # The static archive's LiteRT engines (kLiteRTCompiledModel /
+  # kAdvancedLiteRTCompiledModel) self-register via file-local C++ static
+  # initializers. Linked normally they are dead-stripped → empty engine
+  # registry at runtime ("No available engine for backend: CPU ...
+  # Available (registered) engine types: []"), so loadModel() always fails
+  # on device AND simulator. There is no clean linker fix:
+  #   * -ObjC force-loads only Obj-C, not C++ static initializers.
+  #   * -force_load / -all_load DO pull the registrars in, but also drag in
+  #     the framework's bundled miniaudio → ~1171 duplicate symbols vs the
+  #     wrapper's own miniaudio (build fails to link).
+  #   * No externally-referenceable engine symbol exists (verified via nm on
+  #     all 5886 syms) so a surgical `-u <symbol>` cannot pull just the
+  #     engine TUs.
+  # Fix requires REBUILDING the xcframework from LiteRT-LM source
+  # (scripts/build-ios-engine.sh) with engines registered and without
+  # bundling conflicting third-party libs. See eval/LAYER3_HARNESS.md and
+  # issue #1 §4. The model bundle itself is verified-good (Layer 1).
+
   # Load nitrogen autolinking
   load 'nitrogen/generated/ios/LiteRTLM+autolinking.rb'
   add_nitrogen_files(s)
