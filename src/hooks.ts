@@ -75,9 +75,12 @@ export function useModel(
   const backend = config?.backend;
   const systemPrompt = config?.systemPrompt;
   const maxTokens = config?.maxTokens;
+  const engineMaxTokens = config?.engineMaxTokens;
+  const outputMaxTokens = config?.outputMaxTokens;
   const temperature = config?.temperature;
   const topK = config?.topK;
   const topP = config?.topP;
+  const rawPrompt = config?.rawPrompt;
 
   // Build a stable config object from the destructured primitives
   const nativeConfig = useMemo<LLMConfig>(
@@ -85,11 +88,24 @@ export function useModel(
       ...(backend !== undefined && { backend }),
       ...(systemPrompt !== undefined && { systemPrompt }),
       ...(maxTokens !== undefined && { maxTokens }),
+      ...(engineMaxTokens !== undefined && { engineMaxTokens }),
+      ...(outputMaxTokens !== undefined && { outputMaxTokens }),
       ...(temperature !== undefined && { temperature }),
       ...(topK !== undefined && { topK }),
       ...(topP !== undefined && { topP }),
+      ...(rawPrompt !== undefined && { rawPrompt }),
     }),
-    [backend, systemPrompt, maxTokens, temperature, topK, topP],
+    [
+      backend,
+      systemPrompt,
+      maxTokens,
+      engineMaxTokens,
+      outputMaxTokens,
+      temperature,
+      topK,
+      topP,
+      rawPrompt,
+    ],
   );
 
   /**

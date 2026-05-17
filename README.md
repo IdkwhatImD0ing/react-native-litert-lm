@@ -336,6 +336,21 @@ All exported model URLs are **public — no authentication required**. Pass them
 | Phi-4 Mini    | ~2 GB   | 4 GB+   | Microsoft's small LLM |
 | Qwen 2.5 1.5B | ~1.5 GB | 4 GB+   | Multilingual          |
 
+### Custom fine-tuned `.litertlm` bundles
+
+Custom LoRA fine-tunes exported to a single pre-merged `.litertlm` bundle load
+through the **standard API with no special configuration** — pass the bundle
+path to `loadModel()` (or a URL to `useModel()` / `downloadModel()`) and use
+`sendMessage` / `sendMessageAsync` as usual. Runtime LoRA-adapter switching is
+not required for pre-merged bundles.
+
+The WAVE Gemma 4 E2B fine-tune
+([`Maelstrome/lora-wave-session-r32`](https://huggingface.co/Maelstrome/lora-wave-session-r32),
+`mediapipe/model.litertlm`, ~4.95 GB) is **verified working** on the LiteRT
+runtime — see [`eval/LAYER1_RESULTS.md`](./eval/LAYER1_RESULTS.md). The
+[`eval/`](./eval/) harness is a reusable, zero-dependency way to smoke-test any
+custom bundle before wiring it into the app.
+
 ## API Reference
 
 ### `createLLM(options?): LiteRTLM`
@@ -563,7 +578,15 @@ Certain LiteRT-LM features depend on Rust libraries (llguidance, CXX bridge, Min
 
 Additionally, `PromptTemplate` is patched at build time to use a simplified C++ template formatter instead of the Rust MinijinjaTemplate, which avoids all Rust FFI calls during conversation setup.
 
-> **Text inference works fully without these Rust components.** Only constrained decoding, function calling parsers, and advanced Jinja2 template features are affected.
+> **Caveat (iOS).** These stubs are safe only for models whose tokenizer does
+> not use the HuggingFace Rust FFI. For HF-tokenizer-backed models (e.g. Gemma 4
+> `.litertlm` bundles), the stubbed `tokenizers_decode` / `tokenizers_encode`
+> return `nullptr` and **text inference crashes** (`EXC_BAD_ACCESS` in
+> `HFTokenizer::Decode` during prefill). A non-stubbed engine — built by letting
+> Bazel link the whole engine into `//c:libLiteRTLMEngine.dylib` rather than the
+> static `find *.o` + `libtool` merge (see issue #1) — is required for
+> HF-tokenizer text inference on iOS. Constrained decoding, function-calling
+> parsers, and advanced Jinja2 templates remain unaffected regardless.
 
 ## Architecture
 

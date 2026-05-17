@@ -46,10 +46,31 @@ export interface LLMConfig {
   backend?: Backend;
 
   /**
-   * Maximum number of tokens to generate.
+   * Maximum number of tokens.
    * @default 1024
+   * @deprecated Sets BOTH the engine-wide token cache AND the per-call decode
+   * cap to the same value, which is rarely correct: one value cannot be both
+   * large enough to hold a long input prompt in the engine cache and small
+   * enough to stay within a bundle's compiled decode-chunk shape. Use
+   * {@link engineMaxTokens} + {@link outputMaxTokens} instead.
    */
   maxTokens?: number;
+
+  /**
+   * Engine-wide total token budget (input + output cache; the
+   * `set_max_num_tokens` engine setting). Must be large enough to hold the
+   * full input prompt with headroom for output.
+   * @default 2048
+   */
+  engineMaxTokens?: number;
+
+  /**
+   * Per-call decode output cap (the `set_max_output_tokens` session setting).
+   * Must NOT exceed the bundle's compiled decode-chunk size, or generation
+   * fails with "failed to invoke the compiled model".
+   * @default 1024
+   */
+  outputMaxTokens?: number;
 
   /**
    * Sampling temperature (0.0 = deterministic, 1.0 = creative).
@@ -68,6 +89,19 @@ export interface LLMConfig {
    * @default 0.95
    */
   topP?: number;
+
+  /**
+   * Raw-prompt mode. When true, sendMessage/sendMessageAsync send the prompt
+   * verbatim through the **session API** (`litert_lm_session_generate_content`,
+   * single `kInputText`) instead of the conversation API. The conversation
+   * API applies the model's chat template (Gemma `<start_of_turn>` framing);
+   * fine-tunes trained on a raw combined `system\n\nuser` prompt (e.g. the
+   * WAVE LoRA — verified by the host `litert_lm_main` eval and the probe)
+   * regress to base-model multilingual drift when that template is imposed.
+   * Set this for such fine-tunes so the input matches the training format.
+   * @default false
+   */
+  rawPrompt?: boolean;
 
   /**
    * Whether to run engine validation after loading the model.

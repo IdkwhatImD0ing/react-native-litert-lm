@@ -1,0 +1,19 @@
+{
+  "cli": {
+    "version": ">= 18.0.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "device-local": {
+      "developmentClient": false,
+      "distribution": "internal",
+      "ios": {
+        "simulator": false
+      },
+      "env": {
+        "EXPO_PUBLIC_WAVE_AUTORUN": "1",
+        "EXPO_PUBLIC_WAVE_QUICK": "1"
+      }
+    }
+  }
+}

@@ -29,6 +29,7 @@ import {
   checkBackendSupport,
   type MemoryUsage,
 } from "react-native-litert-lm";
+import { WaveEvalScreen, WAVE_AUTORUN } from "./wave-eval/WaveEvalScreen";
 
 // ─── Asset helpers ───────────────────────────────────────────────────────────
 const TEST_IMAGE_ASSET = require("./test.jpeg");
@@ -101,6 +102,9 @@ function Main() {
   const [streaming, setStreaming] = useState("");
   const [busy, setBusy] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [screen, setScreen] = useState<"chat" | "wave">(
+    WAVE_AUTORUN ? "wave" : "chat",
+  );
   const [liveMemory, setLiveMemory] = useState<MemoryUsage | null>(null);
   const scrollRef = useRef<ScrollView>(null);
 
@@ -180,6 +184,14 @@ function Main() {
   const canInteract = !isReady && !isDownloading && !isLoading;
   const gpuWarning = useMemo(() => checkBackendSupport("gpu"), []);
 
+  if (screen === "wave") {
+    return (
+      <SafeAreaView style={s.root}>
+        <WaveEvalScreen onBack={() => setScreen("chat")} />
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={s.root}>
       <KeyboardAvoidingView
@@ -198,14 +210,23 @@ function Main() {
               {Platform.OS === "ios" ? "Metal" : backend.toUpperCase()}
             </Text>
           </View>
-          <TouchableOpacity
-            style={s.settingsBtn}
-            onPress={() => setShowSettings(!showSettings)}
-          >
-            <Text style={{ fontSize: 18, color: T.text }}>
-              {showSettings ? "✕" : "⚙"}
-            </Text>
-          </TouchableOpacity>
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <TouchableOpacity
+              style={s.settingsBtn}
+              onPress={() => setScreen("wave")}
+              accessibilityLabel="Open Wave eval suite"
+            >
+              <Text style={{ fontSize: 18 }}>🌊</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={s.settingsBtn}
+              onPress={() => setShowSettings(!showSettings)}
+            >
+              <Text style={{ fontSize: 18, color: T.text }}>
+                {showSettings ? "✕" : "⚙"}
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
         {/* ── Settings drawer ────────────────────────────────────────────── */}

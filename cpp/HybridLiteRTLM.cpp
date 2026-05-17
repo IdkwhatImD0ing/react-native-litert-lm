@@ -24,6 +24,7 @@
 #ifdef __APPLE__
 #include "IOSDownloadHelper.h"
 #include <os/proc.h>
+#include <os/log.h>  // os_log reaches idevicesyslog (stdout/stderr do not)
 #endif
 #include <fstream>
 #include <thread>
@@ -323,17 +324,35 @@ void HybridLiteRTLM::loadModelInternal(
     if (config->topP.has_value()) {
       topP_ = config->topP.value();
     }
+    // Unconflate engine cache size vs per-call decode cap (Wave#14 /
+    // upstream hung-yueh#10). Legacy `maxTokens` sets both for back-compat;
+    // explicit engineMaxTokens / outputMaxTokens override individually.
     if (config->maxTokens.has_value()) {
       maxTokens_ = config->maxTokens.value();
+      engineMaxTokens_ = static_cast<size_t>(maxTokens_);
+      outputMaxTokens_ = static_cast<size_t>(maxTokens_);
+    }
+    if (config->engineMaxTokens.has_value()) {
+      engineMaxTokens_ = static_cast<size_t>(config->engineMaxTokens.value());
+    }
+    if (config->outputMaxTokens.has_value()) {
+      outputMaxTokens_ = static_cast<size_t>(config->outputMaxTokens.value());
     }
     if (config->systemPrompt.has_value()) {
       systemPrompt_ = config->systemPrompt.value();
     }
+    if (config->rawPrompt.has_value()) {
+      rawPrompt_ = config->rawPrompt.value();
+    }
   }
   
 #ifdef __APPLE__
-  // Set log verbosity: 2=WARNING (production), 0=INFO (debug)
-  litert_lm_set_min_log_level(2);
+  // NOTE: litert_lm_set_min_log_level is *declared* in v0.10.2 c/engine.h but
+  // is NOT *defined* in v0.10.2 c/engine.cc — it lives in a TU outside the
+  // //c:libLiteRTLMEngine.dylib cc_binary link closure, so referencing it
+  // fails to link against the v0.10.2 engine dylib. LiteRT logs at its default
+  // level; verbosity is not configurable via the C API at this lineage.
+  // (Verified by the issue #1 probe; see scripts/build-ios-engine.sh.)
 
   auto backendStr = [](Backend b) -> const char* {
     switch (b) {
@@ -343,18 +362,23 @@ void HybridLiteRTLM::loadModelInternal(
     }
   };
   
-  auto tryCreateEngine = [&](const char* backend, const char* visionBackend) -> bool {
+  auto tryCreateEngine = [&](const char* backend, const char* visionBackend,
+                             const char* audioBackend) -> bool {
+    // NULL vision/audio backend => do NOT initialize that optional executor.
+    // Required for text-only bundles (e.g. the fine-tuned WAVE bundle): a
+    // non-null audio/vision backend makes LiteRT-LM look for encoders that
+    // aren't in the model and fail engine creation before text generation.
     auto* settings = litert_lm_engine_settings_create(
       modelPath.c_str(),
       backend,
       visionBackend,
-      "cpu" // audio executor: iOS XCFramework lacks compiled audio ops (INTERNAL ERROR at Invoke)
+      audioBackend
     );
     if (!settings) {
       return false;
     }
     
-    litert_lm_engine_settings_set_max_num_tokens(settings, static_cast<int>(maxTokens_));
+    litert_lm_engine_settings_set_max_num_tokens(settings, static_cast<int>(engineMaxTokens_));
     litert_lm_engine_settings_enable_benchmark(settings);
     
     // Set cache directory to the same directory as the model file
@@ -369,17 +393,22 @@ void HybridLiteRTLM::loadModelInternal(
   
   // Try requested backend first (e.g. gpu/gpu)
   const char* primaryBackend = backendStr(backend_);
-  if (!tryCreateEngine(primaryBackend, primaryBackend)) {
+  if (!tryCreateEngine(primaryBackend, primaryBackend, "cpu")) {
     // Fallback chain for when the primary backend fails:
     bool fallbackOk = false;
     if (backend_ != Backend::CPU) {
       // 1) Try CPU main + GPU vision (model's vision encoder often requires GPU)
-      fallbackOk = tryCreateEngine("cpu", "gpu");
+      fallbackOk = tryCreateEngine("cpu", "gpu", "cpu");
       // 2) Try CPU main + CPU vision
-      if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", "cpu");
+      if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", "cpu", "cpu");
     }
     // 3) Try CPU main + no vision (nullptr skips vision executor entirely)
-    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr);
+    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr, "cpu");
+    // 4) Text-only: skip BOTH vision and audio executors. Required for
+    //    text-only bundles (e.g. the fine-tuned WAVE bundle) — every attempt
+    //    above still asks for an audio executor the model lacks, which fails
+    //    engine creation with "TF_LITE_AUDIO_ENCODER_HW not found".
+    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr, nullptr);
     if (fallbackOk) {
       backend_ = Backend::CPU;
     }
@@ -411,7 +440,7 @@ void HybridLiteRTLM::loadModelInternal(
   
   session_config_ = litert_lm_session_config_create();
   if (session_config_) {
-    litert_lm_session_config_set_max_output_tokens(session_config_, static_cast<int>(maxTokens_));
+    litert_lm_session_config_set_max_output_tokens(session_config_, static_cast<int>(outputMaxTokens_));
     
     LiteRtLmSamplerParams sampler{};
     sampler.type = kTopP;
@@ -422,9 +451,15 @@ void HybridLiteRTLM::loadModelInternal(
     litert_lm_session_config_set_sampler_params(session_config_, &sampler);
   }
   
-  createNewConversation();
+  // Raw-prompt mode owns the engine's single session itself (per call, in
+  // generateRawSession). Creating the wrapper conversation here would consume
+  // the one allowed session ("FAILED_PRECONDITION: A session already exists"),
+  // so skip it — the conversation/chat-template path is unused in raw mode.
+  if (!rawPrompt_) {
+    createNewConversation();
+  }
 #endif
-  
+
   isLoaded_ = true;
   history_.clear();
   lastStats_ = GenerationStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -444,29 +479,107 @@ std::shared_ptr<Promise<std::string>> HybridLiteRTLM::sendMessage(const std::str
   });
 }
 
+// Raw-prompt path: feed the prompt verbatim through the session API as a
+// single kInputText — NO conversation, NO chat-template framing. This is the
+// exact sequence the host `litert_lm_main` eval and the issue #1 probe used to
+// get correct English WAVE output; the conversation API's Gemma chat template
+// makes the WAVE LoRA regress to base-model multilingual drift (Chinese).
+// No sampler params: v0.10.2's C-API explicit sampler is unimplemented
+// (engine.cc "Sampler type N not implemented yet"); v0.10.2's own
+// engine_test.cc GenerateContent uses the model's compiled default sampler.
+std::string HybridLiteRTLM::generateRawSession(const std::string& prompt) {
+#ifdef __APPLE__
+  // os_log → idevicesyslog. Grep device log for "WAVE_RAW::".
+  os_log_t lg = os_log_create("com.waveeval.LLMTest", "rawsession");
+  os_log(lg, "WAVE_RAW:: enter promptBytes=%{public}zu engine=%{public}p outMax=%{public}d",
+         prompt.size(), (void*)engine_, (int)outputMaxTokens_);
+  if (!engine_) {
+    os_log_error(lg, "WAVE_RAW:: FAIL engine_ is NULL");
+    throw std::runtime_error("LiteRT-LM: engine not created (raw)");
+  }
+  LiteRtLmSessionConfig* sc = litert_lm_session_config_create();
+  if (!sc) {
+    os_log_error(lg, "WAVE_RAW:: FAIL session_config_create returned NULL");
+    throw std::runtime_error("LiteRT-LM: session_config_create failed (raw)");
+  }
+  litert_lm_session_config_set_max_output_tokens(
+    sc, static_cast<int>(outputMaxTokens_));
+  os_log(lg, "WAVE_RAW:: session_config ok, creating session…");
+  LiteRtLmSession* session = litert_lm_engine_create_session(engine_, sc);
+  if (!session) {
+    litert_lm_session_config_delete(sc);
+    os_log_error(lg, "WAVE_RAW:: FAIL engine_create_session returned NULL");
+    throw std::runtime_error("LiteRT-LM: engine_create_session failed (raw)");
+  }
+  os_log(lg, "WAVE_RAW:: session created, calling generate_content…");
+  InputData input;
+  input.type = kInputText;
+  input.data = prompt.data();
+  input.size = prompt.size();
+  LiteRtLmResponses* responses =
+    litert_lm_session_generate_content(session, &input, 1);
+  std::string result;
+  if (responses) {
+    int nc = litert_lm_responses_get_num_candidates(responses);
+    os_log(lg, "WAVE_RAW:: generate_content returned responses, candidates=%{public}d", nc);
+    if (nc > 0) {
+      const char* txt = litert_lm_responses_get_response_text_at(responses, 0);
+      os_log(lg, "WAVE_RAW:: response_text ptr=%{public}p len=%{public}zu",
+             (void*)txt, txt ? strlen(txt) : (size_t)0);
+      if (txt) result = stripControlTokens(std::string(txt));
+    }
+    litert_lm_responses_delete(responses);
+  } else {
+    os_log_error(lg, "WAVE_RAW:: FAIL generate_content returned NULL responses");
+  }
+  litert_lm_session_delete(session);
+  litert_lm_session_config_delete(sc);
+  if (result.empty()) {
+    os_log_error(lg, "WAVE_RAW:: FAIL empty result after generate");
+    throw std::runtime_error("LiteRT-LM: raw session produced no output");
+  }
+  os_log(lg, "WAVE_RAW:: OK resultBytes=%{public}zu first=%{public}.80s",
+         result.size(), result.c_str());
+  return result;
+#else
+  (void)prompt;
+  return "[iOS only] LiteRT-LM inference not available on this platform.";
+#endif
+}
+
 std::string HybridLiteRTLM::sendMessageInternal(const std::string& message) {
   std::lock_guard<std::mutex> lock(mutex_);
   ensureLoaded();
-  
+
   auto startTime = std::chrono::steady_clock::now();
   std::string result;
-  
+
 #ifdef __APPLE__
+  if (rawPrompt_) {
+    result = generateRawSession(message);
+    auto endTimeRaw = std::chrono::steady_clock::now();
+    lastStats_.totalTime =
+      std::chrono::duration<double, std::milli>(endTimeRaw - startTime).count() / 1000.0;
+    history_.push_back(Message{Role::USER, message});
+    history_.push_back(Message{Role::MODEL, result});
+    return result;
+  }
+
   std::string msgJson = buildTextMessageJson(message);
-  
+
   auto* response = litert_lm_conversation_send_message(
     conversation_, msgJson.c_str(), nullptr);
-  
+
   if (!response) {
     throw std::runtime_error("LiteRT-LM: sendMessage failed");
   }
-  
+
   const char* responseStr = litert_lm_json_response_get_string(response);
   if (responseStr) {
     result = trimWhitespace(extractTextFromResponse(std::string(responseStr)));
   }
   litert_lm_json_response_delete(response);
-  
+
   auto* benchInfo = litert_lm_conversation_get_benchmark_info(conversation_);
   if (benchInfo) {
     int numDecodeTurns = litert_lm_benchmark_info_get_num_decode_turns(benchInfo);
@@ -631,7 +744,41 @@ void HybridLiteRTLM::sendMessageAsync(
   
 #ifdef __APPLE__
   ensureLoaded();
-  
+
+  // Raw-prompt fine-tunes (WAVE LoRA): bypass the conversation/chat-template
+  // path entirely. generateRawSession blocks like the existing stream entry
+  // (run on the large stack — XNNPack needs >512KB) and emits the full text
+  // as one final chunk; the JS side accumulates until done=true.
+  if (rawPrompt_) {
+    os_log_t lgA = os_log_create("com.waveeval.LLMTest", "rawasync");
+    os_log(lgA, "WAVE_RAW:: sendMessageAsync raw branch, msgBytes=%{public}zu",
+           messageCopy.size());
+    runOnLargeStack([&]() {
+      try {
+        std::string out;
+        {
+          std::lock_guard<std::mutex> lk(mutex_);
+          out = generateRawSession(messageCopy);
+          history_.push_back(Message{Role::USER, messageCopy});
+          history_.push_back(Message{Role::MODEL, out});
+        }
+        os_log(lgA, "WAVE_RAW:: sendMessageAsync emitting %{public}zu bytes", out.size());
+        // Honor the streaming contract: callers (e.g. WaveEvalScreen.runOnce)
+        // only accumulate when done==false and DISCARD the token on done==true
+        // (they resolve with the accumulated buffer). So deliver the full text
+        // as a non-final chunk, THEN signal completion with an empty final —
+        // exactly like streamCallbackFn does for the conversation path.
+        ctxOwner->onToken(out, false);
+        ctxOwner->onToken(std::string(""), true);
+      } catch (const std::exception& e) {
+        os_log_error(lgA, "WAVE_RAW:: sendMessageAsync EXCEPTION: %{public}s", e.what());
+        ctxOwner->onToken(std::string("Error: ") + e.what(), false);
+        ctxOwner->onToken(std::string(""), true);
+      }
+    });
+    return;  // ctxOwner auto-freed; raw path does not use StreamContext
+  }
+
   std::string msgJson = buildTextMessageJson(messageCopy);
   
   // Release ownership — the C callback now owns the context via raw pointer.
@@ -835,7 +982,12 @@ void HybridLiteRTLM::resetConversation() {
   lastStats_ = GenerationStats{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   
 #ifdef __APPLE__
-  if (isLoaded_ && engine_) {
+  // In raw-prompt mode there is no persistent conversation (each
+  // generateRawSession owns the engine's single session for its call and
+  // deletes it). Recreating a conversation here would consume that slot and
+  // break the next raw generation. History clear above is the only reset
+  // raw mode needs.
+  if (isLoaded_ && engine_ && !rawPrompt_) {
     createNewConversation();
   }
 #endif
