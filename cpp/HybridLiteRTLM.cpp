@@ -11,6 +11,12 @@
 
 #include "HybridLiteRTLM.hpp"
 
+// Wave#17 Phase 1 diagnostics: os_log reaches idevicesyslog (stderr does
+// not), and we redirect LiteRT/absl stderr to a file in the model dir so
+// its GPU-init failure reason can be pulled off-device.
+#include <os/log.h>
+#include <cstdio>
+
 
 
 
@@ -30,6 +36,16 @@
 #include <regex>
 #include <pthread.h>
 #include <functional>
+
+// Wave#17 Phase 2: included LAST (after NitroModules/ReactCommon headers) —
+// CoreFoundation's macros break the RN bridging template parsing if pulled
+// in earlier. Used to preload the v0.11.0 GPU/Metal accelerator plugins by
+// absolute path from the app bundle so the runtime's leaf-name dlopen
+// resolves the already-loaded image (dyld dedups by install name).
+#include <dlfcn.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 
 namespace margelo::nitro::litertlm {
 
@@ -110,67 +126,31 @@ std::string HybridLiteRTLM::buildAudioMessageJson(const std::string& text, const
 }
 
 /**
- * Gemma / LiteRT-LM control tokens that the iOS C API includes in raw output.
- * The Android Kotlin SDK strips these automatically.
- */
-static const char* kControlTokens[] = {
-  "<end_of_turn>",
-  "<start_of_turn>model",
-  "<start_of_turn>user",
-  "<start_of_turn>",
-  "<eos>",
-};
-
-/**
- * Strip control tokens from model output, preserving whitespace.
- * Streaming tokens like " the", " is" have meaningful leading spaces
- * that must not be trimmed.
+ * Strip Gemma / LiteRT-LM control tokens from model output.
+ * The iOS C API returns raw model text including stop/turn markers
+ * that the Android Kotlin SDK strips automatically.
  */
 static std::string stripControlTokens(const std::string& text) {
+  static const char* tokens[] = {
+    "<end_of_turn>",
+    "<start_of_turn>model",
+    "<start_of_turn>user",
+    "<start_of_turn>",
+    "<eos>",
+  };
   std::string result = text;
-  for (auto* tok : kControlTokens) {
+  for (auto* tok : tokens) {
     std::string t(tok);
     size_t pos;
     while ((pos = result.find(t)) != std::string::npos) {
       result.erase(pos, t.length());
     }
   }
-  return result;
-}
-
-/**
- * Determine how many characters from the start of `text` are safe to emit.
- * If the tail of `text` could be the beginning of a control token (split
- * across chunk boundaries), those characters are withheld until the next
- * chunk confirms whether it's a real token or normal content.
- */
-static size_t safeEmitLength(const std::string& text) {
-  // Find the last '<' — it could be the start of a partial control token
-  size_t lastAngle = text.rfind('<');
-  if (lastAngle == std::string::npos) {
-    return text.length();  // No '<' found, safe to emit all
-  }
-  
-  std::string suffix = text.substr(lastAngle);
-  // Check if this suffix is a prefix of any control token
-  for (auto* tok : kControlTokens) {
-    std::string t(tok);
-    if (suffix.length() < t.length() && t.compare(0, suffix.length(), suffix) == 0) {
-      // This suffix could be the start of a control token — hold it back
-      return lastAngle;
-    }
-  }
-  
-  // The '<' doesn't match any control token prefix, safe to emit all
-  return text.length();
-}
-
-/** Trim leading/trailing whitespace from a complete response. */
-static std::string trimWhitespace(const std::string& text) {
-  size_t start = text.find_first_not_of(" \t\n\r");
+  // Trim leading/trailing whitespace
+  size_t start = result.find_first_not_of(" \t\n\r");
   if (start == std::string::npos) return "";
-  size_t end = text.find_last_not_of(" \t\n\r");
-  return text.substr(start, end - start + 1);
+  size_t end = result.find_last_not_of(" \t\n\r");
+  return result.substr(start, end - start + 1);
 }
 
 std::string HybridLiteRTLM::extractTextFromResponse(const std::string& jsonResponse) {
@@ -263,18 +243,22 @@ void HybridLiteRTLM::createNewConversation() {
     systemMsgPtr = systemMsgJson.c_str();
   }
   
-  // Create conversation config with session config
-  conv_config_ = litert_lm_conversation_config_create(
-    engine_,
-    session_config_,  // may be nullptr for defaults
-    systemMsgPtr,     // system message
-    nullptr,          // tools (not used yet)
-    nullptr,          // messages history
-    false             // constrained decoding
-  );
+  // Create conversation config (v0.11.0: create() takes no args; config is
+  // applied via setters — Wave#13 bridge port).
+  conv_config_ = litert_lm_conversation_config_create();
   if (!conv_config_) {
     throw std::runtime_error("Failed to create conversation config");
   }
+  if (session_config_) {
+    litert_lm_conversation_config_set_session_config(conv_config_,
+                                                     session_config_);
+  }
+  if (systemMsgPtr) {
+    litert_lm_conversation_config_set_system_message(conv_config_,
+                                                     systemMsgPtr);
+  }
+  litert_lm_conversation_config_set_enable_constrained_decoding(conv_config_,
+                                                                false);
   
   // Create conversation
   conversation_ = litert_lm_conversation_create(engine_, conv_config_);
@@ -323,19 +307,21 @@ void HybridLiteRTLM::loadModelInternal(
     if (config->topP.has_value()) {
       topP_ = config->topP.value();
     }
-    // Unconflate engine cache size vs per-call decode cap (Wave#14 /
-    // upstream hung-yueh#10). Legacy `maxTokens` sets both for back-compat;
-    // explicit engineMaxTokens / outputMaxTokens override individually.
     if (config->maxTokens.has_value()) {
       maxTokens_ = config->maxTokens.value();
-      engineMaxTokens_ = static_cast<size_t>(maxTokens_);
-      outputMaxTokens_ = static_cast<size_t>(maxTokens_);
     }
+    // WAVE fork: decouple the engine KV budget from the per-call decode
+    // cap. Explicit knobs win; otherwise fall back to legacy maxTokens so
+    // existing callers don't change behaviour, then to the safe defaults.
     if (config->engineMaxTokens.has_value()) {
-      engineMaxTokens_ = static_cast<size_t>(config->engineMaxTokens.value());
+      engineMaxTokens_ = config->engineMaxTokens.value();
+    } else if (config->maxTokens.has_value()) {
+      engineMaxTokens_ = config->maxTokens.value();
     }
     if (config->outputMaxTokens.has_value()) {
-      outputMaxTokens_ = static_cast<size_t>(config->outputMaxTokens.value());
+      outputMaxTokens_ = config->outputMaxTokens.value();
+    } else if (config->maxTokens.has_value()) {
+      outputMaxTokens_ = config->maxTokens.value();
     }
     if (config->systemPrompt.has_value()) {
       systemPrompt_ = config->systemPrompt.value();
@@ -343,12 +329,10 @@ void HybridLiteRTLM::loadModelInternal(
   }
   
 #ifdef __APPLE__
-  // NOTE: litert_lm_set_min_log_level is *declared* in v0.10.2 c/engine.h but
-  // is NOT *defined* in v0.10.2 c/engine.cc — it lives in a TU outside the
-  // //c:libLiteRTLMEngine.dylib cc_binary link closure, so referencing it
-  // fails to link against the v0.10.2 engine dylib. LiteRT logs at its default
-  // level; verbosity is not configurable via the C API at this lineage.
-  // (Verified by the issue #1 probe; see scripts/build-ios-engine.sh.)
+  // Set log verbosity: 2=WARNING (production), 0=INFO (debug)
+  // Wave#17 Phase 1: temporarily 0 to surface the Metal/MLDrift GPU
+  // engine-creation failure that triggers the silent CPU fallback.
+  litert_lm_set_min_log_level(0);
 
   auto backendStr = [](Backend b) -> const char* {
     switch (b) {
@@ -358,17 +342,12 @@ void HybridLiteRTLM::loadModelInternal(
     }
   };
   
-  auto tryCreateEngine = [&](const char* backend, const char* visionBackend,
-                             const char* audioBackend) -> bool {
-    // NULL vision/audio backend => do NOT initialize that optional executor.
-    // Required for text-only bundles (e.g. the fine-tuned WAVE bundle): a
-    // non-null audio/vision backend makes LiteRT-LM look for encoders that
-    // aren't in the model and fail engine creation before text generation.
+  auto tryCreateEngine = [&](const char* backend, const char* visionBackend) -> bool {
     auto* settings = litert_lm_engine_settings_create(
       modelPath.c_str(),
       backend,
       visionBackend,
-      audioBackend
+      "cpu" // audio executor: iOS XCFramework lacks compiled audio ops (INTERNAL ERROR at Invoke)
     );
     if (!settings) {
       return false;
@@ -376,38 +355,107 @@ void HybridLiteRTLM::loadModelInternal(
     
     litert_lm_engine_settings_set_max_num_tokens(settings, static_cast<int>(engineMaxTokens_));
     litert_lm_engine_settings_enable_benchmark(settings);
+    // Wave#13 lever #1: disable v0.11.0 MTP/speculative decoding — the
+    // tf_lite_mtp_drafter subgraph's DIV/SOFTMAX ops fail XNNPACK prepare
+    // on the from-source build. See if skipping the drafter unblocks
+    // engine creation (Metal already takes the main transformer 100%).
+    litert_lm_engine_settings_set_enable_speculative_decoding(settings, false);
+    os_log(OS_LOG_DEFAULT, "WAVE17 speculative_decoding=false set");
     
     // Set cache directory to the same directory as the model file
     std::string cacheDir = modelPath.substr(0, modelPath.find_last_of('/'));
     litert_lm_engine_settings_set_cache_dir(settings, cacheDir.c_str());
-    
+
+    // Wave#17 Phase 1: one-time redirect of LiteRT/absl stderr to a file
+    // in the model dir so its GPU-init failure reason can be pulled
+    // off-device (idevicesyslog does not capture iOS app stderr).
+    static bool stderrRedirected = false;
+    if (!stderrRedirected) {
+      std::string logPath = cacheDir + "/litert-stderr.log";
+      freopen(logPath.c_str(), "w", stderr);
+      stderrRedirected = true;
+      os_log(OS_LOG_DEFAULT, "WAVE17 stderr -> %{public}s", logPath.c_str());
+    }
+
+    os_log(OS_LOG_DEFAULT,
+           "WAVE17 tryCreateEngine backend=%{public}s vision=%{public}s",
+           backend ? backend : "(null)",
+           visionBackend ? visionBackend : "(null)");
+
     engine_ = litert_lm_engine_create(settings);
     litert_lm_engine_settings_delete(settings);
-    
+    fflush(stderr);
+
+    os_log(OS_LOG_DEFAULT,
+           "WAVE17 tryCreateEngine backend=%{public}s result=%{public}s",
+           backend ? backend : "(null)",
+           engine_ != nullptr ? "OK" : "FAILED(null)");
+
     return engine_ != nullptr;
   };
   
+  // Wave#17 Phase 2: preload the v0.11.0 GPU/Metal accelerator plugins by
+  // absolute path from the app bundle's Frameworks dir. The runtime later
+  // dlopens them by leaf name; preloading the same images first makes that
+  // resolve (dyld returns the already-loaded library).
+  static bool acceleratorsPreloaded = false;
+  if (!acceleratorsPreloaded) {
+    acceleratorsPreloaded = true;
+    char bundlePath[PATH_MAX] = {0};
+    CFBundleRef mainBundle = CFBundleGetMainBundle();
+    bool gotPath = false;
+    if (mainBundle) {
+      CFURLRef url = CFBundleCopyBundleURL(mainBundle);
+      if (url) {
+        gotPath = CFURLGetFileSystemRepresentation(
+            url, true, reinterpret_cast<UInt8*>(bundlePath), PATH_MAX);
+        CFRelease(url);
+      }
+    }
+    // Wave#13/#18 CLiteRTLM (PhoneClaw) architecture: the two GPU plugins are
+    // dlopen'd at runtime. They ship as .framework binaries but keep dylib
+    // install-names (@rpath/libLiteRt*Metal*.dylib), so preloading the
+    // framework binary by absolute path makes LiteRT's later leaf-name
+    // dlopen("libLiteRtMetalAccelerator.dylib") resolve the already-loaded
+    // image. Engine (LiteRTLM) + GemmaModelConstraintProvider are
+    // LC_LOAD_DYLIB-linked and loaded at launch via @rpath — no preload.
+    const char* plugins[] = {
+      "LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator",
+      "LiteRtTopKMetalSampler.framework/LiteRtTopKMetalSampler",
+    };
+    for (const char* rel : plugins) {
+      std::string p = std::string(bundlePath) + "/Frameworks/" + rel;
+      void* h = gotPath ? dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL) : nullptr;
+      os_log(OS_LOG_DEFAULT,
+             "WAVE17 preload %{public}s -> %{public}s",
+             rel, h ? "OK" : (dlerror() ? dlerror() : "FAILED"));
+    }
+  }
+
   // Try requested backend first (e.g. gpu/gpu)
   const char* primaryBackend = backendStr(backend_);
-  if (!tryCreateEngine(primaryBackend, primaryBackend, "cpu")) {
+  if (!tryCreateEngine(primaryBackend, primaryBackend)) {
     // Fallback chain for when the primary backend fails:
     bool fallbackOk = false;
     if (backend_ != Backend::CPU) {
       // 1) Try CPU main + GPU vision (model's vision encoder often requires GPU)
-      fallbackOk = tryCreateEngine("cpu", "gpu", "cpu");
+      fallbackOk = tryCreateEngine("cpu", "gpu");
       // 2) Try CPU main + CPU vision
-      if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", "cpu", "cpu");
+      if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", "cpu");
     }
     // 3) Try CPU main + no vision (nullptr skips vision executor entirely)
-    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr, "cpu");
-    // 4) Text-only: skip BOTH vision and audio executors. Required for
-    //    text-only bundles (e.g. the fine-tuned WAVE bundle) — every attempt
-    //    above still asks for an audio executor the model lacks, which fails
-    //    engine creation with "TF_LITE_AUDIO_ENCODER_HW not found".
-    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr, nullptr);
+    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr);
     if (fallbackOk) {
       backend_ = Backend::CPU;
     }
+    os_log(OS_LOG_DEFAULT,
+           "WAVE17 primary=%{public}s FAILED -> resolved backend=%{public}s",
+           primaryBackend,
+           backend_ == Backend::CPU ? "cpu" : "gpu/other");
+  } else {
+    os_log(OS_LOG_DEFAULT,
+           "WAVE17 primary backend=%{public}s created OK (no fallback)",
+           primaryBackend);
   }
   
   if (!engine_) {
@@ -439,7 +487,7 @@ void HybridLiteRTLM::loadModelInternal(
     litert_lm_session_config_set_max_output_tokens(session_config_, static_cast<int>(outputMaxTokens_));
     
     LiteRtLmSamplerParams sampler{};
-    sampler.type = kTopP;
+    sampler.type = kLiteRtLmSamplerTypeTopP;  // Wave#13: v0.11.0 enum prefix
     sampler.top_k = static_cast<int32_t>(topK_);
     sampler.top_p = static_cast<float>(topP_);
     sampler.temperature = static_cast<float>(temperature_);
@@ -488,7 +536,7 @@ std::string HybridLiteRTLM::sendMessageInternal(const std::string& message) {
   
   const char* responseStr = litert_lm_json_response_get_string(response);
   if (responseStr) {
-    result = trimWhitespace(extractTextFromResponse(std::string(responseStr)));
+    result = extractTextFromResponse(std::string(responseStr));
   }
   litert_lm_json_response_delete(response);
   
@@ -546,26 +594,6 @@ void HybridLiteRTLM::streamCallbackFn(void* callback_data, const char* chunk,
       ctx->lastStats->tokensPerSecond = (ctx->tokenCount / durationMs) * 1000.0;
     }
     
-    // Final flush: do one last clean of the full accumulated response
-    // to emit any text that was withheld by safeEmitLength.
-    std::string cleaned = stripControlTokens(ctx->rawResponse);
-    size_t start = cleaned.find_first_not_of(" \t\n\r");
-    if (start != std::string::npos) {
-      cleaned = cleaned.substr(start);
-      // Strip echoed user message
-      if (!ctx->userMessage.empty() && cleaned.find(ctx->userMessage) == 0) {
-        cleaned = cleaned.substr(ctx->userMessage.length());
-        size_t nextStart = cleaned.find_first_not_of(" \t\n\r");
-        cleaned = (nextStart != std::string::npos) ? cleaned.substr(nextStart) : "";
-      }
-      // Emit any remaining text not yet sent
-      if (cleaned.length() > ctx->lastEmittedLength) {
-        std::string remaining = cleaned.substr(ctx->lastEmittedLength);
-        ctx->onToken(remaining, false);
-      }
-      ctx->fullResponse = cleaned;
-    }
-    
     // Update history (thread-safe)
     {
       std::lock_guard<std::mutex> lock(*ctx->historyMutex);
@@ -580,55 +608,12 @@ void HybridLiteRTLM::streamCallbackFn(void* callback_data, const char* chunk,
   
   if (chunk) {
     std::string token(chunk);
-    
-    // The C API may return JSON-wrapped responses (e.g.
-    // {"role":"model","content":[{"type":"text","text":"Hi"}]})
-    // instead of raw text tokens. Detect and extract text content.
-    std::string raw;
-    if (token.size() > 2 && token[0] == '{' && token.find("\"role\"") != std::string::npos) {
-      raw = HybridLiteRTLM::extractTextFromResponse(token);
-    } else {
-      raw = token;
-    }
-    
-    // Accumulate raw text, then strip control tokens from the FULL buffer.
-    // This correctly handles tokens split across chunk boundaries (e.g.
-    // chunk1="<end_of_tu" chunk2="rn>Hello").
-    ctx->rawResponse += raw;
-    std::string cleaned = stripControlTokens(ctx->rawResponse);
-    
-    // Trim leading whitespace from the overall response
-    size_t start = cleaned.find_first_not_of(" \t\n\r");
-    if (start == std::string::npos) {
-      // Still only whitespace/control tokens — nothing to emit yet
-      return;
-    }
-    cleaned = cleaned.substr(start);
-    
-    // The C API may echo back the user's message before the model response.
-    // Strip the echoed user message prefix if present.
-    if (!ctx->userMessage.empty()) {
-      size_t userPos = cleaned.find(ctx->userMessage);
-      if (userPos == 0) {
-        cleaned = cleaned.substr(ctx->userMessage.length());
-        // Trim any whitespace after the stripped user message
-        size_t nextStart = cleaned.find_first_not_of(" \t\n\r");
-        if (nextStart == std::string::npos) {
-          return;  // Only user message so far, nothing to emit
-        }
-        cleaned = cleaned.substr(nextStart);
-      }
-    }
-    
-    // Only emit text that is "safe" — withhold any trailing characters
-    // that could be the start of a control token split across chunks.
-    size_t safe = safeEmitLength(cleaned);
-    if (safe > ctx->lastEmittedLength) {
-      std::string newText = cleaned.substr(ctx->lastEmittedLength, safe - ctx->lastEmittedLength);
-      ctx->fullResponse = cleaned.substr(0, safe);
-      ctx->lastEmittedLength = safe;
-      ctx->tokenCount++;
-      ctx->onToken(newText, false);
+    // Filter out Gemma control tokens from streamed chunks
+    std::string cleaned = stripControlTokens(token);
+    ctx->fullResponse += cleaned;
+    ctx->tokenCount++;
+    if (!cleaned.empty()) {
+      ctx->onToken(cleaned, false);
     }
   }
 }
@@ -644,9 +629,7 @@ void HybridLiteRTLM::sendMessageAsync(
   // Capture shared state safely — use unique_ptr to prevent leaks
   auto ctxOwner = std::make_unique<StreamContext>();
   ctxOwner->onToken = std::move(onTokenCopy);
-  ctxOwner->rawResponse = "";
   ctxOwner->fullResponse = "";
-  ctxOwner->lastEmittedLength = 0;
   ctxOwner->history = &history_;
   ctxOwner->historyMutex = &mutex_;
   ctxOwner->userMessage = messageCopy;
@@ -728,7 +711,7 @@ std::string HybridLiteRTLM::sendMessageWithImageInternal(
   
   const char* responseStr = litert_lm_json_response_get_string(response);
   if (responseStr) {
-    result = trimWhitespace(extractTextFromResponse(std::string(responseStr)));
+    result = extractTextFromResponse(std::string(responseStr));
   }
   litert_lm_json_response_delete(response);
 #else
@@ -788,7 +771,7 @@ std::string HybridLiteRTLM::sendMessageWithAudioInternal(
   
   const char* responseStr = litert_lm_json_response_get_string(response);
   if (responseStr) {
-    result = trimWhitespace(extractTextFromResponse(std::string(responseStr)));
+    result = extractTextFromResponse(std::string(responseStr));
   }
   litert_lm_json_response_delete(response);
 #else

@@ -28,15 +28,23 @@ Pod::Spec.new do |s|
     "cpp/cpp-adapter.cpp",
   ]
 
-  # Self-contained LiteRT-LM engine dylib (Bazel //c:libLiteRTLMEngine.dylib @
-  # v0.10.2, real Rust HF tokenizer + minijinja linked in) plus its companion
-  # GemmaModelConstraintProvider plugin. Built locally via
-  # scripts/build-ios-engine.sh (the "PhoneClaw recipe", issue #1) or
-  # downloaded by postinstall.js. The engine hard-links the companion via
-  # LC_LOAD_DYLIB (@rpath) so both must be vendored & embedded.
+  # GPU-WORKING set (branch wave/clitertlm-v0110-gpu): PREBUILT LiteRT-LM
+  # v0.11.0 engine (PhoneClaw's CLiteRTLM, renamed -> LiteRTLM) instead of the
+  # from-source v0.10.2 dylib. The from-source Bazel build compiles XNNPACK
+  # aarch64-NEON microkernels EMPTY for ios_arm64 (embedder DIV node fails
+  # XNNPACK Prepare -> engine INTERNAL); the prebuilt v0.11.0 engine has
+  # correct XNNPACK + the Metal accelerator. VERIFIED on iPhone 17 Pro:
+  # stock Gemma 4 E2B at ~50 tok/s on GPU (was ~1.9 CPU). Engine is
+  # model-agnostic -> the same path runs FINE-TUNED .litertlm bundles.
+  # See docs/CLITERTLM-GPU-RECIPE.md. Engine hard-links Gemma companion
+  # (LC_LOAD_DYLIB @rpath); Metal accelerator + TopK sampler are runtime
+  # dlopen plugins (preloaded by cpp/HybridLiteRTLM.cpp before
+  # litert_lm_engine_create). All four must be vendored & embedded.
   s.vendored_frameworks = [
     'ios/Frameworks/LiteRTLM.xcframework',
     'ios/Frameworks/GemmaModelConstraintProvider.xcframework',
+    'ios/Frameworks/LiteRtMetalAccelerator.xcframework',
+    'ios/Frameworks/LiteRtTopKMetalSampler.xcframework',
   ]
 
   s.pod_target_xcconfig = {
