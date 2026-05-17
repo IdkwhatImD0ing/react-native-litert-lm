@@ -9,7 +9,7 @@
       "url": "https://huggingface.co/Maelstrome/lora-wave-session-r32/resolve/main/native/ios/LiteRTLM-ios-frameworks.zip",
       "sha256": "bb5a16c8c6f73e7ca7e0e77dfaa59d9cc6c63415f984fc58ae5debd53dd7029f",
       "bytes": 67312757,
-      "source": "Wave fork iOS frameworks: LiteRT-LM main@2f70ce8, built via scripts/build-ios-engine.sh for react-native-litert-lm@0.3.6, CPU-smoke-verified; replaces the stale upstream v0.10.2 bundle missing from hung-yueh#9"
+      "source": "STALE — points at the OLD static-library build (LiteRT-LM main@2f70ce8) whose engine registrars dead-stripped on device. scripts/build-ios-engine.sh now produces the v0.10.2 self-contained engine dylib + GemmaModelConstraintProvider companion (PhoneClaw recipe, real Rust tokenizer; issue #1, probe-validated). url/sha256/bytes must be refreshed from a fresh LiteRTLM-ios-frameworks.zip once the v0.10.2 device build is uploaded."
     }
   },
   "description": "High-performance LLM inference for React Native using LiteRT-LM. Optimized for Gemma 4 and other on-device language models.",

@@ -578,7 +578,15 @@ Certain LiteRT-LM features depend on Rust libraries (llguidance, CXX bridge, Min
 
 Additionally, `PromptTemplate` is patched at build time to use a simplified C++ template formatter instead of the Rust MinijinjaTemplate, which avoids all Rust FFI calls during conversation setup.
 
-> **Text inference works fully without these Rust components.** Only constrained decoding, function calling parsers, and advanced Jinja2 template features are affected.
+> **Caveat (iOS).** These stubs are safe only for models whose tokenizer does
+> not use the HuggingFace Rust FFI. For HF-tokenizer-backed models (e.g. Gemma 4
+> `.litertlm` bundles), the stubbed `tokenizers_decode` / `tokenizers_encode`
+> return `nullptr` and **text inference crashes** (`EXC_BAD_ACCESS` in
+> `HFTokenizer::Decode` during prefill). A non-stubbed engine — built by letting
+> Bazel link the whole engine into `//c:libLiteRTLMEngine.dylib` rather than the
+> static `find *.o` + `libtool` merge (see issue #1) — is required for
+> HF-tokenizer text inference on iOS. Constrained decoding, function-calling
+> parsers, and advanced Jinja2 templates remain unaffected regardless.
 
 ## Architecture
 

@@ -75,6 +75,8 @@ export function useModel(
   const backend = config?.backend;
   const systemPrompt = config?.systemPrompt;
   const maxTokens = config?.maxTokens;
+  const engineMaxTokens = config?.engineMaxTokens;
+  const outputMaxTokens = config?.outputMaxTokens;
   const temperature = config?.temperature;
   const topK = config?.topK;
   const topP = config?.topP;
@@ -85,11 +87,22 @@ export function useModel(
       ...(backend !== undefined && { backend }),
       ...(systemPrompt !== undefined && { systemPrompt }),
       ...(maxTokens !== undefined && { maxTokens }),
+      ...(engineMaxTokens !== undefined && { engineMaxTokens }),
+      ...(outputMaxTokens !== undefined && { outputMaxTokens }),
       ...(temperature !== undefined && { temperature }),
       ...(topK !== undefined && { topK }),
       ...(topP !== undefined && { topP }),
     }),
-    [backend, systemPrompt, maxTokens, temperature, topK, topP],
+    [
+      backend,
+      systemPrompt,
+      maxTokens,
+      engineMaxTokens,
+      outputMaxTokens,
+      temperature,
+      topK,
+      topP,
+    ],
   );
 
   /**

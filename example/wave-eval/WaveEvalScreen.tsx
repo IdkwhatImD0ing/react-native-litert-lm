@@ -16,7 +16,7 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import { useModel } from "react-native-litert-lm";
+import { useModel, GEMMA_4_E2B_IT } from "react-native-litert-lm";
 import promptsJson from "./wave-prompts.json";
 import outputsJson from "./wave-outputs.json";
 import {
@@ -27,17 +27,45 @@ import {
   type WaveScore,
 } from "./score";
 
+// Device-memory test: the 5 GB mediapipe bundle OOM-kills the app on device
+// (signal 9). The ~2.56 GB litert-lm-v3 variant ~halves resident memory.
+// (mediapipe 5 GB original kept here for reference.)
+// const WAVE_URL = "https://huggingface.co/Maelstrome/lora-wave-session-r32/resolve/main/mediapipe/model.litertlm";
 const WAVE_URL =
-  "https://huggingface.co/Maelstrome/lora-wave-session-r32/resolve/main/mediapipe/model.litertlm";
+  "https://huggingface.co/Maelstrome/lora-wave-session-r32/resolve/main/litert-lm-v3/model.litertlm";
 
 // Headless reproducibility: when EXPO_PUBLIC_WAVE_AUTORUN=1 is set at build
 // time, the app lands directly on this screen and runs the suite on mount,
 // emitting one grep-able structured line ("WAVE_EVAL_RESULT::{…}") to the
 // device log so a simulator/CI run is captured without manual taps.
 export const WAVE_AUTORUN = process.env.EXPO_PUBLIC_WAVE_AUTORUN === "1";
+// A1b discriminator: load stock litert-community Gemma instead of the WAVE
+// bundle on the (patched) iOS framework, and just report engine-create
+// success/failure. Splits "iOS build generically broken" vs "this MediaPipe
+// bundle on iOS".
+const STOCK_TEST = process.env.EXPO_PUBLIC_WAVE_STOCKTEST === "1";
+// Quick mode (reviewer #3): prove load + ONE short generation before the full
+// 3-prompt suite. `reflection` only — smallest input (~624 tok), the fastest
+// on-device proof that loadModel + generation actually work. The env var only
+// SEEDS the initial state (headless autorun back-compat); there is also an
+// explicit in-UI toggle, so it no longer depends on build-time env inlining
+// being reliable.
+const QUICK_ENV = process.env.EXPO_PUBLIC_WAVE_QUICK === "1";
 const RESULT_MARKER = "WAVE_EVAL_RESULT::";
 
-const PROMPTS = promptsJson as WavePrompt[];
+const ALL_PROMPTS = promptsJson as WavePrompt[];
+const REFLECTION_ONLY = ALL_PROMPTS.filter((p) => p.key === "reflection");
+
+// Human-facing identity of the bundle under test, derived from WAVE_URL so the
+// UI never shows a stale hard-coded size. The cache filename mirrors
+// modelFactory's generic-basename disambiguation
+// (".../<variant>/model.litertlm" → "<variant>-model.litertlm").
+const WAVE_SEGMENTS = WAVE_URL.split("/").filter(Boolean);
+const WAVE_VARIANT = WAVE_SEGMENTS[WAVE_SEGMENTS.length - 2] ?? "wave";
+const WAVE_BASENAME = WAVE_SEGMENTS[WAVE_SEGMENTS.length - 1];
+const WAVE_CACHE_FILE = /^model\.(litertlm|task|bin|tflite)$/i.test(WAVE_BASENAME)
+  ? `${WAVE_VARIANT}-${WAVE_BASENAME}`
+  : WAVE_BASENAME;
 const REFS = outputsJson as WaveRef[];
 const REF_BY_KEY: Record<string, WaveRef> = Object.fromEntries(
   REFS.map((r) => [r.key, r]),
@@ -75,12 +103,25 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
   const [phase, setPhase] = useState<string>("Idle");
   const [rows, setRows] = useState<Row[]>([]);
   const [fatal, setFatal] = useState<string | null>(null);
+  const [quick, setQuick] = useState(QUICK_ENV);
+
+  // Prompt set is reactive to the in-UI Quick toggle (not build-time env).
+  const prompts = useMemo<WavePrompt[]>(
+    () => (quick ? REFLECTION_ONLY : ALL_PROMPTS),
+    [quick],
+  );
 
   const config = useMemo(
     () => ({
       backend,
       systemPrompt: "",
-      maxTokens: 4096, // KV cache; checkin prefill ≈ 3.2k tokens (matches Layer 1)
+      // Unconflated (Wave#14): engine cache must hold checkin's ~3.2k-token
+      // prompt; output cap must stay within the bundle's compiled decode
+      // chunk (WAVE reference outputs were ≤223 tokens — 256 is safe). The
+      // old single `maxTokens: 4096` conflated both → over the decode chunk
+      // → "failed to invoke the compiled model" (= finding #3).
+      engineMaxTokens: 4096,
+      outputMaxTokens: 256,
       temperature: 0,
       topK: 1,
       autoLoad: false,
@@ -91,7 +132,7 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
   );
 
   const { model, isReady, downloadProgress, error, load, memorySummary } =
-    useModel(WAVE_URL, config);
+    useModel(STOCK_TEST ? GEMMA_4_E2B_IT : WAVE_URL, config);
 
   const runOnce = useCallback(
     (message: string) =>
@@ -118,12 +159,28 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
     setFatal(null);
     setRows([]);
     try {
-      setPhase("Downloading / loading bundle (~4.95 GB)…");
+      setPhase(
+        STOCK_TEST
+          ? "A1b: loading STOCK litert-community Gemma…"
+          : `Downloading / loading WAVE bundle "${WAVE_VARIANT}" (cache: ${WAVE_CACHE_FILE})…`,
+      );
       await load();
       if (!model) throw new Error("model not available after load()");
 
+      if (STOCK_TEST) {
+        // Discriminator only: did the engine create for the stock model on
+        // the patched iOS framework? (no generation needed)
+        setPhase("✅ A1b: STOCK model loaded — engine created OK");
+        // eslint-disable-next-line no-console
+        console.log(
+          RESULT_MARKER +
+            JSON.stringify({ stockTest: true, stockLoaded: true }),
+        );
+        return;
+      }
+
       const out: Row[] = [];
-      for (const p of PROMPTS) {
+      for (const p of prompts) {
         setPhase(`Running "${p.key}"…`);
         try {
           model.resetConversation();
@@ -171,7 +228,7 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
     } finally {
       setRunning(false);
     }
-  }, [load, model, runOnce, backend]);
+  }, [load, model, runOnce, backend, prompts]);
 
   // One-shot headless autorun (EXPO_PUBLIC_WAVE_AUTORUN=1).
   const autoRan = useRef(false);
@@ -182,7 +239,7 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
     }
   }, [runSuite]);
 
-  const allPass = rows.length === PROMPTS.length && rows.every((r) => r.pass);
+  const allPass = rows.length === prompts.length && rows.every((r) => r.pass);
   const peakRss = memorySummary?.peakResidentBytes;
 
   return (
@@ -196,7 +253,8 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
       </View>
       <Text style={st.sub}>
         Layer 3 · downloadModel → loadModel → sendMessageAsync · greedy
-        (temp 0, topK 1) · 3 canonical WAVE surfaces vs LiteRT reference
+        (temp 0, topK 1) · {prompts.length} WAVE surface
+        {prompts.length === 1 ? "" : "s"} vs LiteRT reference
       </Text>
 
       <View style={st.pillRow}>
@@ -214,13 +272,22 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
         ))}
         <TouchableOpacity
           disabled={running}
+          onPress={() => setQuick((q) => !q)}
+          style={[st.pill, quick && st.pillOn, running && { opacity: 0.5 }]}
+        >
+          <Text style={[st.pillTxt, quick && st.pillTxtOn]}>QUICK</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          disabled={running}
           onPress={runSuite}
           style={[st.runBtn, running && { opacity: 0.5 }]}
         >
           {running ? (
             <ActivityIndicator color="#fff" size="small" />
           ) : (
-            <Text style={st.runTxt}>Run Wave eval suite</Text>
+            <Text style={st.runTxt}>
+              {quick ? "Run quick (reflection)" : "Run Wave eval suite"}
+            </Text>
           )}
         </TouchableOpacity>
       </View>
@@ -238,6 +305,11 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
           {isReady ? "engine ready" : "engine not loaded"} · peak RSS{" "}
           {fmtBytes(peakRss)}
           {peakRss && peakRss > 6 * 1024 ** 3 ? " ⚠️ >6GB" : ""}
+        </Text>
+        <Text style={st.statusSub} numberOfLines={2}>
+          bundle: {STOCK_TEST ? "STOCK litert-community Gemma" : WAVE_VARIANT} ·
+          cache: {STOCK_TEST ? "—" : WAVE_CACHE_FILE} · {prompts.length} surface
+          {prompts.length === 1 ? "" : "s"}
         </Text>
       </View>
 

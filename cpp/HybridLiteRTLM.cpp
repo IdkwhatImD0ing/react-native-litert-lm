@@ -323,8 +323,19 @@ void HybridLiteRTLM::loadModelInternal(
     if (config->topP.has_value()) {
       topP_ = config->topP.value();
     }
+    // Unconflate engine cache size vs per-call decode cap (Wave#14 /
+    // upstream hung-yueh#10). Legacy `maxTokens` sets both for back-compat;
+    // explicit engineMaxTokens / outputMaxTokens override individually.
     if (config->maxTokens.has_value()) {
       maxTokens_ = config->maxTokens.value();
+      engineMaxTokens_ = static_cast<size_t>(maxTokens_);
+      outputMaxTokens_ = static_cast<size_t>(maxTokens_);
+    }
+    if (config->engineMaxTokens.has_value()) {
+      engineMaxTokens_ = static_cast<size_t>(config->engineMaxTokens.value());
+    }
+    if (config->outputMaxTokens.has_value()) {
+      outputMaxTokens_ = static_cast<size_t>(config->outputMaxTokens.value());
     }
     if (config->systemPrompt.has_value()) {
       systemPrompt_ = config->systemPrompt.value();
@@ -332,8 +343,12 @@ void HybridLiteRTLM::loadModelInternal(
   }
   
 #ifdef __APPLE__
-  // Set log verbosity: 2=WARNING (production), 0=INFO (debug)
-  litert_lm_set_min_log_level(2);
+  // NOTE: litert_lm_set_min_log_level is *declared* in v0.10.2 c/engine.h but
+  // is NOT *defined* in v0.10.2 c/engine.cc — it lives in a TU outside the
+  // //c:libLiteRTLMEngine.dylib cc_binary link closure, so referencing it
+  // fails to link against the v0.10.2 engine dylib. LiteRT logs at its default
+  // level; verbosity is not configurable via the C API at this lineage.
+  // (Verified by the issue #1 probe; see scripts/build-ios-engine.sh.)
 
   auto backendStr = [](Backend b) -> const char* {
     switch (b) {
@@ -343,18 +358,23 @@ void HybridLiteRTLM::loadModelInternal(
     }
   };
   
-  auto tryCreateEngine = [&](const char* backend, const char* visionBackend) -> bool {
+  auto tryCreateEngine = [&](const char* backend, const char* visionBackend,
+                             const char* audioBackend) -> bool {
+    // NULL vision/audio backend => do NOT initialize that optional executor.
+    // Required for text-only bundles (e.g. the fine-tuned WAVE bundle): a
+    // non-null audio/vision backend makes LiteRT-LM look for encoders that
+    // aren't in the model and fail engine creation before text generation.
     auto* settings = litert_lm_engine_settings_create(
       modelPath.c_str(),
       backend,
       visionBackend,
-      "cpu" // audio executor: iOS XCFramework lacks compiled audio ops (INTERNAL ERROR at Invoke)
+      audioBackend
     );
     if (!settings) {
       return false;
     }
     
-    litert_lm_engine_settings_set_max_num_tokens(settings, static_cast<int>(maxTokens_));
+    litert_lm_engine_settings_set_max_num_tokens(settings, static_cast<int>(engineMaxTokens_));
     litert_lm_engine_settings_enable_benchmark(settings);
     
     // Set cache directory to the same directory as the model file
@@ -369,17 +389,22 @@ void HybridLiteRTLM::loadModelInternal(
   
   // Try requested backend first (e.g. gpu/gpu)
   const char* primaryBackend = backendStr(backend_);
-  if (!tryCreateEngine(primaryBackend, primaryBackend)) {
+  if (!tryCreateEngine(primaryBackend, primaryBackend, "cpu")) {
     // Fallback chain for when the primary backend fails:
     bool fallbackOk = false;
     if (backend_ != Backend::CPU) {
       // 1) Try CPU main + GPU vision (model's vision encoder often requires GPU)
-      fallbackOk = tryCreateEngine("cpu", "gpu");
+      fallbackOk = tryCreateEngine("cpu", "gpu", "cpu");
       // 2) Try CPU main + CPU vision
-      if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", "cpu");
+      if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", "cpu", "cpu");
     }
     // 3) Try CPU main + no vision (nullptr skips vision executor entirely)
-    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr);
+    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr, "cpu");
+    // 4) Text-only: skip BOTH vision and audio executors. Required for
+    //    text-only bundles (e.g. the fine-tuned WAVE bundle) — every attempt
+    //    above still asks for an audio executor the model lacks, which fails
+    //    engine creation with "TF_LITE_AUDIO_ENCODER_HW not found".
+    if (!fallbackOk) fallbackOk = tryCreateEngine("cpu", nullptr, nullptr);
     if (fallbackOk) {
       backend_ = Backend::CPU;
     }
@@ -411,7 +436,7 @@ void HybridLiteRTLM::loadModelInternal(
   
   session_config_ = litert_lm_session_config_create();
   if (session_config_) {
-    litert_lm_session_config_set_max_output_tokens(session_config_, static_cast<int>(maxTokens_));
+    litert_lm_session_config_set_max_output_tokens(session_config_, static_cast<int>(outputMaxTokens_));
     
     LiteRtLmSamplerParams sampler{};
     sampler.type = kTopP;

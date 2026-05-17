@@ -241,11 +241,6 @@ LITERT_LM_C_API_EXPORT
 void litert_lm_engine_settings_set_num_decode_tokens(
     LiteRtLmEngineSettings* settings, int num_decode_tokens);
 
-// Returns the last error message from a failed C API call.
-// Returns an empty string if no error has occurred.
-// The returned pointer is valid until the next C API call on the same thread.
-LITERT_LM_C_API_EXPORT
-
 // Creates a LiteRT LM Engine from the given settings. The caller is responsible
 // for destroying the engine using `litert_lm_engine_delete`.
 //

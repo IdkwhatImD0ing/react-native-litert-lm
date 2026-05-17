@@ -49,6 +49,17 @@ ios/Frameworks/
 LiteRTLM-ios-frameworks.zip
 # Bazel build cache for LiteRT-LM source compilation
 .litert-lm-build/
+# Probe (issue #1): clone, built binaries, symlinks, fixtures, build output —
+# only the SwiftPM scaffold + scripts are committed (see probe/.gitignore)
+probe/.PhoneClaw/
+probe/.cache/
+probe/.pkg-work/
+probe/.probe*
+probe/PhoneClawProbe/Frameworks/
+probe/PhoneClawProbe/Sources/PhoneClawEngine
+probe/PhoneClawProbe/.build/
+probe/PhoneClawProbe/.swiftpm/
+probe/PhoneClawProbe/Tests/PhoneClawProbeTests/Resources/
 *.pte
 *.bin
 *.gguf

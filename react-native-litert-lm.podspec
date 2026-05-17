@@ -28,10 +28,16 @@ Pod::Spec.new do |s|
     "cpp/cpp-adapter.cpp",
   ]
 
-  # Prebuilt LiteRT-LM C engine (static library built from Bazel //c:engine target).
-  # Downloaded from GitHub releases by postinstall.js, or built locally via:
-  #   scripts/build-ios-engine.sh
-  s.vendored_frameworks = 'ios/Frameworks/LiteRTLM.xcframework'
+  # Self-contained LiteRT-LM engine dylib (Bazel //c:libLiteRTLMEngine.dylib @
+  # v0.10.2, real Rust HF tokenizer + minijinja linked in) plus its companion
+  # GemmaModelConstraintProvider plugin. Built locally via
+  # scripts/build-ios-engine.sh (the "PhoneClaw recipe", issue #1) or
+  # downloaded by postinstall.js. The engine hard-links the companion via
+  # LC_LOAD_DYLIB (@rpath) so both must be vendored & embedded.
+  s.vendored_frameworks = [
+    'ios/Frameworks/LiteRTLM.xcframework',
+    'ios/Frameworks/GemmaModelConstraintProvider.xcframework',
+  ]
 
   s.pod_target_xcconfig = {
     'CLANG_CXX_LANGUAGE_STANDARD' => 'c++20',
@@ -45,24 +51,13 @@ Pod::Spec.new do |s|
     'OTHER_LDFLAGS' => '$(inherited) -ObjC',
   }
 
-  # KNOWN DEFECT — prebuilt iOS LiteRTLM.xcframework is not usable as-is.
-  # The static archive's LiteRT engines (kLiteRTCompiledModel /
-  # kAdvancedLiteRTCompiledModel) self-register via file-local C++ static
-  # initializers. Linked normally they are dead-stripped → empty engine
-  # registry at runtime ("No available engine for backend: CPU ...
-  # Available (registered) engine types: []"), so loadModel() always fails
-  # on device AND simulator. There is no clean linker fix:
-  #   * -ObjC force-loads only Obj-C, not C++ static initializers.
-  #   * -force_load / -all_load DO pull the registrars in, but also drag in
-  #     the framework's bundled miniaudio → ~1171 duplicate symbols vs the
-  #     wrapper's own miniaudio (build fails to link).
-  #   * No externally-referenceable engine symbol exists (verified via nm on
-  #     all 5886 syms) so a surgical `-u <symbol>` cannot pull just the
-  #     engine TUs.
-  # Fix requires REBUILDING the xcframework from LiteRT-LM source
-  # (scripts/build-ios-engine.sh) with engines registered and without
-  # bundling conflicting third-party libs. See eval/LAYER3_HARNESS.md and
-  # issue #1 §4. The model bundle itself is verified-good (Layer 1).
+  # NOTE: the prior static-library xcframework had its LiteRT engine
+  # registrars dead-stripped (empty engine registry at runtime). That is
+  # RESOLVED by the dynamic cc_binary recipe in scripts/build-ios-engine.sh:
+  # //c:libLiteRTLMEngine.dylib is linkstatic+linkshared, so Bazel retains the
+  # registrars and the real Rust tokenizer; no stubs, no libtool merge. Proven
+  # end-to-end on-device by the issue #1 probe (English WAVE generation at the
+  # v0.10.2 fine-tune-preserving lineage).
 
   # Load nitrogen autolinking
   load 'nitrogen/generated/ios/LiteRTLM+autolinking.rb'
