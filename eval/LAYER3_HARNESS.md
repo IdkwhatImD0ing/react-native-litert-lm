@@ -185,6 +185,39 @@ engineering (investigate the iOS build config/stubs/packaging) — but the
 **Layer 1 remains the verification of record** that the WAVE fine-tune is
 intact and the bundle is shippable on the LiteRT runtime.
 
+---
+
+## ✅ RESOLVED ON DEVICE — 2026-05-17 (supersedes "finding #3 unresolved" above)
+
+Finding #3 is **fixed**. Root cause was self-inflicted: the old
+`build-ios-engine.sh` static `find *.o` + `libtool` merge couldn't resolve the
+HuggingFace tokenizer Rust FFI and **stubbed it to `nullptr`** → on-device
+`EXC_BAD_ACCESS` in `HFTokenizer::Decode` (and, on the HF `main` build, the
+empty-engine-registry crash). The "rebuild from a newer tag" path was correctly
+ruled out — but the right move was the **opposite**: rebuild at **v0.10.2** and
+let Bazel link the whole engine (real Rust tokenizer + minijinja) into one
+`cc_binary` dylib instead of hand-merging objects.
+
+**Proven, in order:** host probe (`probe/`) → v0.10.2 emits correct English
+on-domain WAVE (newer mains → Chinese/degenerate); ported into the wrapper
+(`scripts/build-ios-engine.sh` rewritten, `scripts/stubs/`+`patches/` deleted,
+podspec vendors both xcframeworks; commit `5ce6450`, branch
+`wave/ios-v0102-real-tokenizer`); `pod install` + example sim build green;
+**physical iPhone 17 Pro (iOS 26.4.2): engine loads + generates end-to-end on
+CPU and GPU — no crash, no `NO_AVAILABLE_ENGINE`, no tokenizer `SIGSEGV`, no
+CJK/pad/loop.** ~15 tok/s CPU / ~14 GPU; full 2.56 GB bundle on-device.
+
+**Reproducible process:** see `scripts/build-ios-engine.sh` (the v0.10.2
+"PhoneClaw recipe"), the device-deploy recipe + gotchas in issue #1
+(comment 4469759034) and project memory `ios-tokenizer-sigsegv-rootcause.md`.
+
+**Remaining (NOT the Layer-3 blocker — a working-engine quality tune):**
+eval gates not yet all-green — `checkin` under-generates (~47–61 chars),
+`reflection` JSON structure, `phase` low/CPU-vs-GPU-divergent cosine. No
+degeneracy markers → fine-tune intact; gaps are decoding-config
+(max-tokens/early-stop, chat-template, sampler), now iterable on a working
+engine. Diagnosis in progress (capturing raw on-device output text).
+
 ## Acceptance (issue #1 §6 Layer 3)
 
 - 3/3 surfaces PASS their gates (expected — Layer 1 already passed with these

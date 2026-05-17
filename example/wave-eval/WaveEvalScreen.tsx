@@ -124,6 +124,12 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
       outputMaxTokens: 256,
       temperature: 0,
       topK: 1,
+      // WAVE LoRA was fine-tuned on the raw combined `system\n\nuser` prompt
+      // (host litert_lm_main eval + issue #1 probe = English). The wrapper's
+      // default conversation API imposes Gemma's chat template → the fine-tune
+      // regresses to base-model multilingual drift (Chinese on-device).
+      // rawPrompt routes through the session API verbatim — the fix.
+      rawPrompt: true,
       autoLoad: false,
       enableMemoryTracking: true,
       maxMemorySnapshots: 64,
@@ -186,6 +192,15 @@ export function WaveEvalScreen({ onBack }: { onBack: () => void }) {
           model.resetConversation();
         } catch {}
         const { text, ms } = await runOnce(combinedPrompt(p));
+        // Raw generated text, one grep-able line per surface. RN console.log
+        // reaches the device unified log UNREDACTED (unlike the native
+        // <private> NSLog), so this lets the on-device output be inspected
+        // directly (issue #1 on-device quality diagnosis).
+        // eslint-disable-next-line no-console
+        console.log(
+          "WAVE_OUTPUT::" +
+            JSON.stringify({ key: p.key, backend, chars: text.length, text }),
+        );
         let tps: number | null = null;
         try {
           tps = model.getStats()?.tokensPerSecond ?? null;

@@ -91,6 +91,19 @@ export interface LLMConfig {
   topP?: number;
 
   /**
+   * Raw-prompt mode. When true, sendMessage/sendMessageAsync send the prompt
+   * verbatim through the **session API** (`litert_lm_session_generate_content`,
+   * single `kInputText`) instead of the conversation API. The conversation
+   * API applies the model's chat template (Gemma `<start_of_turn>` framing);
+   * fine-tunes trained on a raw combined `system\n\nuser` prompt (e.g. the
+   * WAVE LoRA — verified by the host `litert_lm_main` eval and the probe)
+   * regress to base-model multilingual drift when that template is imposed.
+   * Set this for such fine-tunes so the input matches the training format.
+   * @default false
+   */
+  rawPrompt?: boolean;
+
+  /**
    * Whether to run engine validation after loading the model.
    * When enabled, sends a quick test inference ("Hi") and waits up to 30s
    * for a response to confirm the backend works. This is useful for GPU/NPU

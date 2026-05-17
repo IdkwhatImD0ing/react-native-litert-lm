@@ -80,6 +80,7 @@ export function useModel(
   const temperature = config?.temperature;
   const topK = config?.topK;
   const topP = config?.topP;
+  const rawPrompt = config?.rawPrompt;
 
   // Build a stable config object from the destructured primitives
   const nativeConfig = useMemo<LLMConfig>(
@@ -92,6 +93,7 @@ export function useModel(
       ...(temperature !== undefined && { temperature }),
       ...(topK !== undefined && { topK }),
       ...(topP !== undefined && { topP }),
+      ...(rawPrompt !== undefined && { rawPrompt }),
     }),
     [
       backend,
@@ -102,6 +104,7 @@ export function useModel(
       temperature,
       topK,
       topP,
+      rawPrompt,
     ],
   );
 
